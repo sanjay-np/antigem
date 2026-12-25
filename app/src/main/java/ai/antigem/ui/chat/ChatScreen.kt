@@ -437,6 +437,9 @@ fun ChatScreen(
             carryDraftToNewChat[0] = true
         }
     }
+    val autoOffered by viewModel.autoOffered.collectAsState()
+    val autoPicked by viewModel.autoPicked.collectAsState()
+    val routerNotice by viewModel.routerNotice.collectAsState()
     val claudeBackend = viewModel.claudeBackend
     val claudePending by claudeBackend.pendingPermissions.collectAsState()
     val claudeStatus by viewModel.claudeAccount.status.collectAsState()
@@ -996,10 +999,11 @@ fun ChatScreen(
 
     LaunchedEffect(conversationKey, draftKey) {
         val chatChanged = conversationKey != activeConversationKey
+        val routed = chatChanged && viewModel.takeMovedDraft(activeConversationKey, conversationKey)
         if (draftKey != activeDraftKey) {
             // The first send can keep the conversation ID. Any text already typed for the next turn stays in the box.
             val carry = if (chatChanged) {
-                (carryDraftToNewChat[0] && currentConv?.title == "New Chat") ||
+                routed || (carryDraftToNewChat[0] && currentConv?.title == "New Chat") ||
                     (isCodexChat && codexBackend.otherIdForDraft(conversationKey) == activeConversationKey) ||
                     (teamDm?.nativeId == conversationKey && teamDm.fromComposer && teamDm.originId == activeConversationKey)
             } else {
@@ -1581,7 +1585,13 @@ fun ChatScreen(
             statusLabels = agentEntries.associate { it.agent to it.label },
             onNewJarvisChat = if (showJarvisShortcut) { { showJarvisModeConfirmation = true } } else null,
             teamsSelected = linkedTeamMember != null,
-            onOpenTeams = if (teamsAvailable) { { ai.antigem.ui.teams.TeamsOverlayState.showNewChatPicker.value = true } } else null
+            onOpenTeams = if (teamsAvailable) { { ai.antigem.ui.teams.TeamsOverlayState.showNewChatPicker.value = true } } else null,
+            // (a Jarvis or Teams chat keeps its agent)
+            auto = if (autoOffered && !isJarvisTextChat && linkedTeamMember == null) {
+                ai.antigem.ui.components.AutoChoice(autoPicked, currentConv?.agent) {
+                    if (viewModel.selectAuto()) carryDraftToNewChat[0] = true
+                }
+            } else null
         )
     }
 
@@ -1596,6 +1606,14 @@ fun ChatScreen(
             }
             viewModel.selectConversation(targetId)
         }
+    }
+    /** The other chat of a task the Auto router moved. Back returns, as from a linked chat. */
+    val openRoutedChat: (ai.antigem.data.agent.queue.QueueKey) -> Unit = { target ->
+        currentConv?.id?.takeIf { it.isNotBlank() && it != target.chat }?.let { currentId ->
+            ai.antigem.ui.components.ChatViewStash.save(currentId, linkOpenGroups.toMap())
+            conversationBackStack.add(currentId)
+        }
+        viewModel.selectConversation(target.chat, target.agent)
     }
     val navigateBackConversation: () -> Unit = {
         while (conversationBackStack.isNotEmpty()) {
@@ -2601,7 +2619,7 @@ fun ChatScreen(
                     inputExpanded = false
                     return@ChatInputBar
                 }
-                val unreadable = if (isClaudeChat) attachments.filter { a ->
+                val unreadable = if (isClaudeChat && !viewModel.routesNextMessage()) attachments.filter { a ->
                     a.isAudio || a.mimeType?.startsWith("audio/") == true || a.mimeType?.startsWith("video/") == true
                 } else emptyList()
                 if (unreadable.isNotEmpty()) {
@@ -2640,6 +2658,13 @@ fun ChatScreen(
             voiceNotesEnabled = isAgyChat,
             cascadeId = activeConversationKey,
             focusRequester = chatInputFocusRequester,
+            routerCard = routerNotice?.let { notice -> {
+                ai.antigem.ui.components.RouterCard(
+                    notice, onOpenChat = openRoutedChat, onContinue = viewModel::continueOnNextTool,
+                    onSettings = { navigation.settings(SettingsLaunch(SettingsSection.AUTO_ROUTER)) },
+                    onClose = viewModel::closeRouterNotice
+                )
+            } },
             messageQueue = viewModel.messageQueue,
             queuedMessages = queuedMessages,
             onSendQueuedNow = { viewModel.sendQueuedNow(it) },

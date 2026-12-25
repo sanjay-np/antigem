@@ -360,6 +360,25 @@ class MessageQueueManager(
         changed()
     }
 
+    /** Keep waiting messages back: the chat may go on with another agent (see [transfer]). */
+    internal fun hold(key: QueueKey) = update(key) { it.copy(paused = it.paused ?: QueuePause.ERROR) }
+
+    /**
+     * The chat [from] goes on as [to] on another agent: [first] is sent there, then the messages still waiting. A row
+     * with the id of [first] is that same message, left behind by a send that failed. False when it does not fit.
+     */
+    internal fun transfer(from: QueueKey, to: QueueKey, first: PendingMessage): Boolean {
+        if (!loaded) return false
+        val old = queues[from]
+        val waiting = old?.items.orEmpty().filter { it.id != first.id }.map { it.copy(steerTurn = null) }
+        val next = ChatQueue(to, listOf(first) + waiting, automatic = old?.automatic, awaitingTurn = false)
+        if (!QueueLimits.valid(queues.values.filter { it.key != from && it.key != to } + next)) return false
+        queues.remove(from)
+        queues[to] = next
+        changed()
+        return true
+    }
+
     fun forget(key: QueueKey) {
         if (!loaded) forgotten += key
         queues.remove(key)

@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,14 +64,20 @@ internal fun ColumnScope.AgentControls(
     Box(Modifier.fillMaxWidth().heightIn(min = minimum)) { controls() }
 }
 
+/** The Auto router's entry, before the agents. [tool]: the agent it picked for the chat on screen. */
+internal class AutoChoice(val selected: Boolean, val tool: AgentKind?, val onPick: () -> Unit) {
+    /** What the chosen entry is called: it also says which agent answers. */
+    val name: String get() = if (selected && tool != null) L.components.routerCard.autoTool(tool.label()) else L.common.auto
+}
+
 /**
  * New chats use a compact selector by default. The optional full row shows round badges (the agent's logo, its name below, a ring
  * on the chosen one). [statusColors] adds each agent's status dot and [statusLabels] its status for TalkBack.
- * [onNewJarvisChat] adds a Jarvis button at the end. The row appears when there are at least two agent choices
+ * [auto] adds the Auto router first, [onNewJarvisChat] a Jarvis button at the end. The row appears when there are at least two agent choices
  * or a Jarvis button. All badges scroll together when the row exceeds the available width.
  */
 @Composable
-fun AgentPicker(
+internal fun AgentPicker(
     selected: AgentKind,
     onSelect: (AgentKind) -> Unit,
     modifier: Modifier = Modifier,
@@ -79,18 +86,19 @@ fun AgentPicker(
     statusLabels: Map<AgentKind, String> = emptyMap(),
     onNewJarvisChat: (() -> Unit)? = null,
     teamsSelected: Boolean = false,
-    onOpenTeams: (() -> Unit)? = null
+    onOpenTeams: (() -> Unit)? = null,
+    auto: AutoChoice? = null
 ) {
     val visibleAgents = AgentKind.entries.filter { it in agents }
     if (ModernUi.compact) {
-        CompactAgentPicker(selected, visibleAgents, statusColors, statusLabels, teamsSelected, onSelect, onNewJarvisChat, onOpenTeams, modifier)
+        CompactAgentPicker(selected, visibleAgents, statusColors, statusLabels, teamsSelected, onSelect, onNewJarvisChat, onOpenTeams, auto, modifier)
         return
     }
     if (visibleAgents.size < 2 && onNewJarvisChat == null && onOpenTeams == null) return
     AgentIconRow(
         visibleAgents = visibleAgents, selected = selected, monochrome = ModernUi.monochromePicker,
         modifier = modifier, onSelect = onSelect, statusColors = statusColors, statusLabels = statusLabels,
-        onNewJarvisChat = onNewJarvisChat, teamsSelected = teamsSelected, onOpenTeams = onOpenTeams
+        onNewJarvisChat = onNewJarvisChat, teamsSelected = teamsSelected, onOpenTeams = onOpenTeams, auto = auto
     )
 }
 
@@ -106,10 +114,12 @@ internal fun AgentIconRow(
     statusLabels: Map<AgentKind, String> = emptyMap(),
     onNewJarvisChat: (() -> Unit)? = null,
     teamsSelected: Boolean = false,
-    onOpenTeams: (() -> Unit)? = null
+    onOpenTeams: (() -> Unit)? = null,
+    auto: AutoChoice? = null
 ) {
     val ink = MaterialTheme.colorScheme.onSurface
-    val itemCount = visibleAgents.size + (if (onNewJarvisChat != null) 1 else 0) + (if (onOpenTeams != null) 1 else 0)
+    val itemCount = visibleAgents.size + (if (onNewJarvisChat != null) 1 else 0) + (if (onOpenTeams != null) 1 else 0) +
+        (if (auto != null) 1 else 0)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -119,10 +129,24 @@ internal fun AgentIconRow(
         horizontalArrangement = Arrangement.spacedBy(if (itemCount >= 6) 2.dp else 6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.Top
     ) {
+        if (auto != null) {
+            val accent = if (monochrome) ink else MaterialTheme.colorScheme.primary
+            val description = auto.name
+            ChatPickerBadge(
+                label = L.common.auto,
+                background = pickerFill(accent, monochrome, auto.selected),
+                selectionColor = accent.takeIf { auto.selected },
+                modifier = Modifier
+                    .selectable(selected = auto.selected, role = Role.Tab, onClick = auto.onPick)
+                    .semantics { contentDescription = description }
+            ) {
+                Icon(Icons.AutoMirrored.Outlined.AltRoute, null, tint = accent, modifier = Modifier.size(22.dp))
+            }
+        }
         visibleAgents.forEach { agent ->
             AgentBadge(
                 agent = agent,
-                isSelected = agent == selected,
+                isSelected = agent == selected && auto?.selected != true,
                 monochrome = monochrome,
                 statusColor = statusColors[agent],
                 statusLabel = statusLabels[agent],

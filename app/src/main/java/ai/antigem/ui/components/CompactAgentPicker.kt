@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,12 +59,18 @@ internal fun CompactAgentPicker(
     onSelect: (AgentKind) -> Unit,
     onNewJarvisChat: (() -> Unit)?,
     onOpenTeams: (() -> Unit)?,
+    auto: AutoChoice?,
     modifier: Modifier
 ) {
     val choices = buildList {
+        if (auto != null) {
+            add(AgentChoice("auto", auto.name, auto.selected && !teamsSelected, {
+                Icon(Icons.AutoMirrored.Outlined.AltRoute, null, Modifier.size(it.dp), tint = MaterialTheme.colorScheme.primary)
+            }, pick = auto.onPick))
+        }
         agents.forEach { agent ->
             add(AgentChoice(
-                agent.name, agent.label(), selected == agent && !teamsSelected,
+                agent.name, agent.label(), selected == agent && !teamsSelected && auto?.selected != true,
                 { AgentLogo(agent, Modifier.size(it.dp)) },
                 statusLabels[agent], statusColors[agent]
             ) { onSelect(agent) })
@@ -75,6 +82,7 @@ internal fun CompactAgentPicker(
             add(AgentChoice("teams", L.common.teams, teamsSelected, { TeamsEmblemIcon(it.dp, TeamsAccent) }, pick = onOpenTeams))
         }
     }
+    val shortcutsAt = agents.size + (if (auto != null) 1 else 0)
     val current = choices.firstOrNull { it.active } ?: choices.firstOrNull() ?: return
     val canSwitch = choices.size > 1
     val anchor = rememberChatAnchor()
@@ -170,7 +178,7 @@ internal fun CompactAgentPicker(
         // One column lets the glass popup measure all agents and optional shortcuts.
         Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
             choices.forEachIndexed { index, choice ->
-                if (index == agents.size && index > 0) ChatMenuDivider()
+                if (index == shortcutsAt && index > 0) ChatMenuDivider()
                 AgentPickerOption(choice, checked = pending?.let { it.id == choice.id } ?: choice.active) {
                     if (open && (entry == null || (entry.shown && !entry.accepted))) {
                         entry?.accepted = true

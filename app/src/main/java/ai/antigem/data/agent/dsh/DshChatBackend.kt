@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.dsh
 
+import ai.antigem.data.agent.AgentLimits
 import android.app.Application
 import android.util.Log
 import ai.antigem.data.agent.queue.QueueDelivery
@@ -1151,7 +1152,10 @@ class DshChatBackend(
     }
 
     private fun fail(clientId: String, title: String, e: Throwable?) {
-        attachedId?.let { store.onTurnEnded(kind, it, true, false) }
+        attachedId?.let { id ->
+            AgentLimits.text(e?.message)?.let { store.onLimit(kind, id, it) }
+            store.onTurnEnded(kind, id, true, false)
+        }
         Log.w(TAG, "$title: ${e?.message}")
         transcript.removeLocalPrompt(clientId)
         val notInstalled = (e as? DshRpcException)?.notInstalled == true
@@ -1673,6 +1677,7 @@ class DshChatBackend(
                 val d = ev.o("data")
                 if (type == "turn/end") {
                     val reason = d.o("reason").str("kind")
+                    if (reason == "error") AgentLimits.dsh(d.o("reason").o("error"))?.let { store.onLimit(kind, sid, it) }
                     store.onTurnEnded(kind, sid, reason == "error" || reason == "max-tokens", reason == "aborted" || reason == "interrupted")
                 }
                 // context for the model only: never shown, never kept

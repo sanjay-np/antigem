@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.agy
 
+import ai.antigem.data.agent.AgentLimits
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
@@ -1941,6 +1942,7 @@ class AgyChatBackend(
                     _optimisticSend.value?.let { it.conversationId == conversationId && trajectoryEngine.hasSeenClientTag(it.tag) } == true)
             ) {
                 val failed = msgs.lastOrNull()?.content?.contains("<!-- error:") == true
+                if (failed) AgentLimits.card(msgs.lastOrNull()?.content)?.let { store.onLimit(kind, conversationId, it) }
                 store.onTurnEnded(kind, conversationId, failed, false)
             }
             _optimisticSend.value?.let { o ->
@@ -2818,6 +2820,7 @@ class AgyChatBackend(
                     // already on the hub (e.g. a voice call started it): nothing to start, carry on and send
                     if (startRes.isFailure && !isAlreadyOnHub(startRes.exceptionOrNull()?.message)) {
                         delivery?.rejected()
+                        AgentLimits.text(startRes.exceptionOrNull()?.message)?.let { store.onLimit(kind, conv.id, it) }
                         store.onTurnEnded(kind, conv.id, true, false)
                         val rawErr = startRes.exceptionOrNull()?.message ?: L.agent.agyChatBackend.failedToStartConversationOnDaemon
                         val err = if (conv.isCloud) AgyCloud.friendlyError(rawErr) else rawErr
@@ -2936,7 +2939,10 @@ class AgyChatBackend(
                 }
 
                 if (sendRes.isSuccess) delivery?.accepted() else delivery?.rejected()
-                if (!queued && sendRes.isFailure) store.onTurnEnded(kind, conv.id, true, false)
+                if (!queued && sendRes.isFailure) {
+                    AgentLimits.text(sendRes.exceptionOrNull()?.message)?.let { store.onLimit(kind, conv.id, it) }
+                    store.onTurnEnded(kind, conv.id, true, false)
+                }
                 if (sendRes.isFailure && _compacting.value?.conversationId == conv.id) _compacting.value = null
                 if (sendRes.isSuccess) {
                     isPromptInFlight = false

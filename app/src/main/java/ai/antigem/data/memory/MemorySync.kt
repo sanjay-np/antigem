@@ -1,8 +1,8 @@
 package ai.antigem.data.memory
 
 import ai.antigem.data.agent.ChatCompletionMonitor
+import ai.antigem.data.agent.VisibleText
 import ai.antigem.data.checkpoint.ProjectCheckpoints
-import ai.antigem.data.files.AttachedFiles
 import ai.antigem.data.jarvis.JarvisPreferences
 import ai.antigem.data.memory.MemoryBridgeClient.SyncResult
 import ai.antigem.data.memory.MemoryBridgeClient.Turn
@@ -46,13 +46,6 @@ object MemorySync {
     fun onRewind(id: String) {
         if (AgentMemory.saveHistory.value && id.isNotBlank()) rewinds[id] = true
     }
-    private val thought = Regex("<!--\\s*thought[^>]*-->[\\s\\S]*?(<!--\\s*/thought\\s*-->|$)")
-    private val thoughtTag = Regex("<thought>[\\s\\S]*?</thought>", RegexOption.IGNORE_CASE)
-    private val thinkingTag = Regex("<thinking>[\\s\\S]*?</thinking>", RegexOption.IGNORE_CASE)
-    private val errorCard = Regex("<!--\\s*error[^>]*-->[\\s\\S]*?<!--\\s*/error\\s*-->")
-    private val trailingSpace = Regex("[ \t]+\n")
-    private val extraLines = Regex("\n{3,}")
-    private val comment = Regex("<!--[\\s\\S]*?-->")
 
     @Synchronized
     fun start(viewModel: ChatViewModel) {
@@ -273,13 +266,12 @@ object MemorySync {
         return out
     }
 
-    private fun userText(raw: String): String =
-        PromptExpansion.collapse(AttachedFiles.extract(raw, "memory").first).trim()
+    private fun userText(raw: String): String = VisibleText.user(raw)
 
     // Match the bridge's top-level fence rules. When history is off, the
     // rest of the reply (including examples inside larger fences) stays local.
     private fun visibleReply(raw: String, blocksOnly: Boolean): String {
-        val text = replyText(raw)
+        val text = VisibleText.reply(raw)
         if (!blocksOnly) return text
         val blocks = StringBuilder()
         var marker = ' '
@@ -311,15 +303,5 @@ object MemorySync {
             offset += line.length + 1
         }
         return blocks.toString()
-    }
-
-    private fun replyText(raw: String): String {
-        var s = PromptExpansion.collapse(raw)
-        s = errorCard.replace(s, "")
-        s = thought.replace(s, "")
-        s = thoughtTag.replace(s, "")
-        s = thinkingTag.replace(s, "")
-        s = comment.replace(s, "")
-        return s.replace(trailingSpace, "\n").replace(extraLines, "\n\n").trim()
     }
 }

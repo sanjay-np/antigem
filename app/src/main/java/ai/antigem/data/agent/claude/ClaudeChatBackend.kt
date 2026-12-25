@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.claude
 
+import ai.antigem.data.agent.AgentLimits
 import android.app.Application
 import android.util.Log
 import ai.antigem.data.agent.queue.QueueDelivery
@@ -1862,7 +1863,10 @@ class ClaudeChatBackend(
                     "result" -> {
                         val failed = data["is_error"]?.jsonPrimitive?.contentOrNull == "true" ||
                             data["subtype"]?.jsonPrimitive?.contentOrNull?.startsWith("error") == true
-                        attachedId?.let { store.onTurnEnded(kind, it, failed, false) }
+                        attachedId?.let { id ->
+                            if (failed) AgentLimits.claude(data)?.let { store.onLimit(kind, id, it) }
+                            store.onTurnEnded(kind, id, failed, false)
+                        }
                         queuedRestart?.let {
                             queuedRestart = null
                             restartOn(it)
@@ -1937,7 +1941,10 @@ class ClaudeChatBackend(
                         if (transcript.isTurnActive || (frame.exit_code ?: 0) != 0) {
                             pendingDelivery?.second?.rejected()
                             pendingDelivery = null
-                            attachedId?.let { store.onTurnEnded(kind, it, true, false) }
+                            attachedId?.let { id ->
+                                AgentLimits.text(err)?.let { store.onLimit(kind, id, it) }
+                                store.onTurnEnded(kind, id, true, false)
+                            }
                             if ((frame.exit_code ?: 0) != 0) {
                                 transcript.addError(L.agent.claudeChatBackend.claudeCodeStopped, err.ifBlank { L.agent.claudeChatBackend.theClaudeProcessExitedWithCode(frame.exit_code) })
                             }

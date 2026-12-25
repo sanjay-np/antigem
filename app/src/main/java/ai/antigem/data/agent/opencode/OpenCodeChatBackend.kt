@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.opencode
 
+import ai.antigem.data.agent.AgentLimits
 import android.app.Application
 import android.util.Log
 import ai.antigem.data.agent.queue.QueueDelivery
@@ -1154,6 +1155,7 @@ class OpenCodeChatBackend(
     }
 
     private fun fail(id: String, msgId: String, pendingTurn: ActiveTurn?, title: String, e: Throwable?) {
+        AgentLimits.text(e?.message)?.let { store.onLimit(kind, id, it) }
         store.onTurnEnded(kind, id, true, false)
         Log.w(TAG, "$title: ${e?.message}")
         val abandonedTurn = pendingTurn != null && activeTurns[id] === pendingTurn
@@ -1742,10 +1744,14 @@ class OpenCodeChatBackend(
             "session.retry.scheduled" -> if (sid != null && sid != attachedId) {
                 val n = d.long("attempt")?.let { (it - 1).toInt() } ?: ((retriesBySession[sid] ?: 0) + 1)
                 retriesBySession[sid] = n
-                if (n > OpenCodeTranscript.MAX_RETRIES) backendScope.launch { interrupt(sid) }
+                if (n > OpenCodeTranscript.MAX_RETRIES) {
+                    AgentLimits.openCode(d.o("error"))?.let { store.onLimit(kind, sid, it) }
+                    backendScope.launch { interrupt(sid) }
+                }
             }
             "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.idle" ->
                 sid?.let {
+                    if (type == "session.execution.failed") AgentLimits.openCode(d.o("error"))?.let { hit -> store.onLimit(kind, it, hit) }
                     store.onTurnEnded(kind, it, type == "session.execution.failed", type == "session.execution.interrupted")
                     activeTurns.remove(it)
                     if (running.remove(it)) publishConversations()
@@ -1763,6 +1769,8 @@ class OpenCodeChatBackend(
         if (type == "session.retry.scheduled" && transcript.retries > OpenCodeTranscript.MAX_RETRIES) {
             // OpenCode would keep retrying a provider that keeps failing: stop after a few tries and say why
             val why = transcript.lastRetryError
+            // the turn then ends as "interrupted", which says nothing about the limit any more
+            AgentLimits.openCode(d.o("error"))?.let { store.onLimit(kind, sid, it) }
             transcript.addError(
                 "Gave up after ${OpenCodeTranscript.MAX_RETRIES} retries",
                 "The provider kept failing" + (if (why.isNotBlank()) ": $why" else ".") + " Try again later or pick another model."

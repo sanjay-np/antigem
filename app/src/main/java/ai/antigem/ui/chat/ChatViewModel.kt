@@ -26,6 +26,19 @@ import ai.antigem.domain.model.ChatAttachment
 import ai.antigem.domain.model.Conversation
 import ai.antigem.domain.model.MessageRole
 import ai.antigem.domain.model.ModelQuota
+import ai.antigem.domain.model.QuotaWindowUi
+import ai.antigem.domain.router.LimitHit
+import ai.antigem.domain.router.RecapBuilder
+import ai.antigem.domain.router.RecapTurn
+import ai.antigem.domain.router.RouterPick
+import ai.antigem.domain.router.RouterRules
+import ai.antigem.domain.router.RouterTool
+import ai.antigem.domain.router.UsageWindow
+import ai.antigem.data.agent.AgentLimits
+import ai.antigem.data.agent.VisibleText
+import ai.antigem.data.router.AutoRouter
+import ai.antigem.data.router.FileNeeds
+import ai.antigem.data.router.StuckChat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
@@ -148,6 +161,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** The first-launch agent choice was made. */
     val hasChosenAgents: StateFlow<Boolean> = agentPrefs.hasChosen
 
+    /** Settings → Agents → Auto router: which tool a new chat starts on, and where it goes on at a limit. */
+    internal val router = AutoRouter(application)
+
     private val _isApplyingAgents = MutableStateFlow(false)
     /** The bridge is restarting for a new agent selection. */
     val isApplyingAgents: StateFlow<Boolean> = _isApplyingAgents.asStateFlow()
@@ -254,6 +270,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             ai.antigem.ui.teams.TeamsNav.showUnsupportedAgent()
             return false
         }
+        router.select(false)
         claudePrefs.setNewChatAgent(agent)
         val isFreshChat = cur == null || cur.isEmptyDraft(messages.value, dmHandoff.value)
         if (isFreshChat && cur?.agent != agent) {
@@ -407,15 +424,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // a new dsh chat starts dsh only once something is typed (~300 MB while it runs)
         if (isDshActive) dshBackend.warmUp()
     }
-    fun startNewChat(useSharedDraft: Boolean = true) = startNewChat(
-        newChatAgent.value.takeIf { it in enabledAgents.value }
+    fun startNewChat(useSharedDraft: Boolean = true) = attachNewChat(
+        autoAgent() ?: newChatAgent.value.takeIf { it in enabledAgents.value }
             ?: if (AgentKind.AGY in enabledAgents.value) AgentKind.AGY else enabledAgents.value.firstOrNull() ?: AgentKind.AGY,
-        useSharedDraft = useSharedDraft
+        useSharedDraft, null
     )
 
-    /** New chat with [agent] (e.g. `/clear` in a Claude chat), without changing the new-chat default. */
-    fun startNewChat(agent: AgentKind, useSharedDraft: Boolean = false) =
+    /** New chat with [agent] (e.g. `/clear` in a Claude chat), without changing the new-chat default. It stays on [agent]. */
+    fun startNewChat(agent: AgentKind, useSharedDraft: Boolean = false) {
         attachNewChat(agent, useSharedDraft, null)
+        store.currentConversation.value?.let { router.keepOn(it.id) }
+    }
 
     private fun attachNewChat(agent: AgentKind, useSharedDraft: Boolean, draft: Conversation?) {
         _dmHandoff.value = null
@@ -740,6 +759,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             draft.items.value.forEach(::discardAttachment)
         }
         messageQueue.forget(queueKey(agentOf(id), id))
+        router.forget(queueKey(agentOf(id), id))
+        sentMessages.remove(id)
+        recaps.remove(id)
         when (agentOf(id)) {
             AgentKind.CLAUDE -> claudeBackend.deleteConversation(id)
             AgentKind.OPENCODE -> openCodeBackend.deleteConversation(id)
@@ -819,7 +841,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             for (job in pending) job.join()
             _isUploadingAttachment.first { !it }
-            if (currentConversation.value?.let { queueKey(it.agent, it.id) } == destination) sendNow(content)
+            if (currentConversation.value?.let { queueKey(it.agent, it.id) } != destination || sendNow(content)) return@launch
+            // no tool can take it (see routeFirstMessage): the box was cleared already, so the text goes back into it
+            if (destination != null && destination in router.stuck.value) {
+                _returnedContextDrafts.update { it + (destination to ContextDraft(content, emptyList())) }
+            }
         }
         return true
     }
@@ -839,7 +865,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             return false
         }
+        if (delivery == null) routeFirstMessage(content, attachments)?.let { return it }
         val destination = currentConversation.value?.let { queueKey(it.agent, it.id) }
+        destination?.let(::closeStuck)
         // An explicit cancellation must always reach the running turn.
         if (delivery == null && isCodexActive && content.trim().equals("/stop", true) && attachments.isEmpty()) {
             stopStreaming()
@@ -919,6 +947,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val normal = intercepted === expanded
         // ...unless the message starts with the agent's own command: then it goes after the command, or waits
         val placement = if (normal) hiddenPlacement(typed) else HiddenPlacement.FRONT
+        val hasEarlier = messages.value.any { m -> m.role == MessageRole.USER }
         val send: (String?) -> Unit = { memory ->
             val context = if (normal && placement != HiddenPlacement.HOLD) {
                 GlobalContext.outgoing(chatId, messages.value.any { it.role == MessageRole.USER })
@@ -929,7 +958,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     if (deferred || delivery.steerTurn != null) delivery.defer() else delivery.rejected()
                     return
                 }
-                val blocks = listOfNotNull(memory, note).map(PromptExpansion::hidden)
+                val recap = recaps[chatId]?.takeIf { normal && !hasEarlier && placement != HiddenPlacement.HOLD }
+                val blocks = listOfNotNull(memory, note).map(PromptExpansion::hidden) +
+                    listOfNotNull(recap?.let { PromptExpansion.labeled("", it) }) // hidden too, and safe to quote chat text in
                 val prompt = if (normal) expanded else intercepted
                 val prepared = when {
                     blocks.isEmpty() -> prompt
@@ -939,6 +970,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (delivery == null) rememberCopies(chatId, refs, attachments)
                 context?.fingerprint?.let { stampGlobalContext(chatId, it) }
                 if (memory != null) ai.antigem.data.memory.AgentMemory.markSent(chatId ?: currentConversation.value?.id)
+                if (chatId != null && destination != null && router.isRouted(destination)) {
+                    sentMessages[chatId] = SentMessage(content, attachments, delivery?.message?.id)
+                }
                 val backend = backendOf(currentConversation.value?.agent)
                 if (deferred) {
                     withSendAttachments(attachments, delivery) { backend.sendMessage(prepared, delivery) }
@@ -969,7 +1003,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // waits for it briefly); messages typed meanwhile go after it, in order
         memoryWait?.let { w -> w.queue += send; return true }
         val conv = currentConversation.value
-        val hasEarlier = messages.value.any { m -> m.role == MessageRole.USER }
         // (not an Antigravity cloud chat: it runs in Google's cloud and cannot read the memory files)
         if (!normal || conv == null || conv.cloudProjectId != null || !ai.antigem.data.memory.AgentMemory.wants(conv.agent, chatId, hasEarlier)) {
             send(null)
@@ -2385,6 +2418,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         else -> AuthPreferences.currentBridgeHttpUrl
     })
 
+    /** A custom provider's model works without the plan's sign-in. */
+    private fun claudeStateForModel() = claudeAccount.state.value.withCustomModels(
+        ai.antigem.data.agent.claude.ClaudeChatBackend.providerOf(claudeBackend.selectedModelId.value).isNotBlank()
+    )
+
+    private fun codexStateForModel() = codexBackend.state.value.withCustomModels(
+        ai.antigem.data.agent.codex.codexProviderOf(codexBackend.selectedModelId.value).isNotBlank()
+    )
+
     /** A fresh snapshot from the selected backend. Combined UI flows may still describe the previous chat. */
     private fun queueTarget(): QueueTarget? {
         val c = store.currentConversation.value ?: return null
@@ -2395,12 +2437,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val turn = backend.queueTurn.value?.takeIf { it.chat == c.id }
         val available = when (c.agent) {
             AgentKind.AGY -> systemConnectionState.value.canSend && !agyBackend.isReconnecting.value && !agyBackend.readFailed.value
-            AgentKind.CLAUDE -> claudeAccount.state.value.withCustomModels(
-                ai.antigem.data.agent.claude.ClaudeChatBackend.providerOf(claudeBackend.selectedModelId.value).isNotBlank()
-            ) == ai.antigem.data.agent.claude.ClaudeStatus.READY
-            AgentKind.CODEX -> codexBackend.state.value.withCustomModels(
-                ai.antigem.data.agent.codex.codexProviderOf(codexBackend.selectedModelId.value).isNotBlank()
-            ) == ai.antigem.data.agent.codex.CodexState.READY
+            AgentKind.CLAUDE -> claudeStateForModel() == ai.antigem.data.agent.claude.ClaudeStatus.READY
+            AgentKind.CODEX -> codexStateForModel() == ai.antigem.data.agent.codex.CodexState.READY
             AgentKind.OPENCODE -> openCodeBackend.state.value == ai.antigem.data.agent.opencode.OpenCodeState.READY
             AgentKind.DSH -> dshBackend.state.value == ai.antigem.data.agent.dsh.DshState.READY
             AgentKind.LOCAL -> localBackend.state.value == ai.antigem.data.agent.local.LocalState.READY &&
@@ -2436,6 +2474,404 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    // ==================== AUTO ROUTER ====================
+
+    /** Auto shows in the agent picker: it is on and has at least two tools to choose from. */
+    val autoOffered: StateFlow<Boolean> = combine(router.settings, enabledAgents) { s, on -> s.enabled && s.tools.count { it in on } >= 2 }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** Auto (not a tool the user named) decides for the chat on screen: the picker marks it. */
+    internal val autoPicked: StateFlow<Boolean> = combine(autoOffered, router.settings, router.fixed, store.currentConversation) { offered, s, fixed, chat ->
+        offered && s.selected && (chat == null || chat.id !in fixed)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private fun autoTools(): List<AgentKind> = router.settings.value.tools.filter { it in enabledAgents.value }
+
+    /** Auto is the default for new chats (read from the settings, [autoOffered] can lag behind at start-up). */
+    private fun autoSelected() = router.settings.value.let { it.enabled && it.selected } && autoTools().size >= 2
+
+    private fun serverOf(agent: AgentKind) = queueKey(agent, "").server
+
+    /** The tool on hold is one of the current connection. */
+    internal fun isHere(hold: ai.antigem.data.router.ToolHold) = hold.server == serverOf(hold.agent)
+
+    /** Not at a limit check: the tool is there and signed in, or its state is still being read. */
+    private fun canUse(agent: AgentKind): Boolean = agent in enabledAgents.value && when (agent) {
+        // (signed out, the hub still takes messages; a custom provider needs no Google sign-in)
+        AgentKind.AGY -> systemConnectionState.value.let {
+            it.canSend && (it.isAuth || ai.antigem.data.agent.agy.AgyProvider.enabled())
+        }
+        AgentKind.CLAUDE -> claudeStateForModel().let {
+            it == ai.antigem.data.agent.claude.ClaudeStatus.READY || it == ai.antigem.data.agent.claude.ClaudeStatus.CHECKING
+        }
+        AgentKind.CODEX -> codexStateForModel().let {
+            it == ai.antigem.data.agent.codex.CodexState.READY || it == ai.antigem.data.agent.codex.CodexState.CHECKING
+        }
+        AgentKind.OPENCODE -> openCodeBackend.state.value.let {
+            it == ai.antigem.data.agent.opencode.OpenCodeState.READY || it == ai.antigem.data.agent.opencode.OpenCodeState.CHECKING
+        }
+        AgentKind.DSH -> dshBackend.state.value.let {
+            it == ai.antigem.data.agent.dsh.DshState.READY || it == ai.antigem.data.agent.dsh.DshState.CHECKING
+        }
+        AgentKind.LOCAL -> false
+    }
+
+    /** False only when the tool's selected model is known to read text alone. */
+    private fun readsImages(agent: AgentKind): Boolean {
+        val (models, selected) = when (agent) {
+            AgentKind.AGY -> agyBackend.availableModels.value to agyBackend.selectedModelId.value
+            AgentKind.CLAUDE -> claudeBackend.availableModels.value to claudeBackend.selectedModelId.value
+            AgentKind.OPENCODE -> openCodeBackend.availableModels.value to openCodeBackend.selectedModelId.value
+            AgentKind.CODEX -> codexBackend.availableModels.value to codexBackend.selectedModelId.value
+            AgentKind.DSH -> dshBackend.availableModels.value to dshBackend.selectedModelId.value
+            AgentKind.LOCAL -> return false
+        }
+        return models.firstOrNull { it.id == selected }?.supportsImages != false
+    }
+
+    /** The plan limits that count for the tool's selected model. OpenCode and DeepSeek Harness report none. */
+    private fun usageOf(agent: AgentKind): List<UsageWindow> {
+        fun QuotaWindowUi.toUsage() = UsageWindow(1.0 - remaining, resetIso?.let {
+            runCatching { java.time.OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull()
+        })
+        val group = when (agent) {
+            AgentKind.CLAUDE -> {
+                val model = claudeBackend.selectedModelId.value
+                if (ai.antigem.data.agent.claude.ClaudeChatBackend.providerOf(model).isNotEmpty()) null
+                else ai.antigem.data.agent.claude.ClaudeQuotaGroups.groupOf(
+                    model, claudeBackend.modelLabel(model),
+                    ai.antigem.data.agent.claude.ClaudeQuotaGroups.groups(claudeAccount.usage.value, claudeBackend.rateLimits.value),
+                    ai.antigem.domain.model.ModelGroupPrefs.overrides(ai.antigem.domain.model.QuotaAgent.CLAUDE).value
+                )
+            }
+            AgentKind.AGY -> agyBackend.availableModels.value.firstOrNull { it.id == agyBackend.selectedModelId.value }?.let {
+                ai.antigem.domain.model.AgyQuotaGroups.groupOf(
+                    it, ai.antigem.domain.model.AgyQuotaGroups.groups(agyBackend.quotaSummary.value),
+                    ai.antigem.domain.model.ModelGroupPrefs.overrides(ai.antigem.domain.model.QuotaAgent.AGY).value
+                )
+            }
+            AgentKind.CODEX -> {
+                val limits = codexBackend.rateLimits.value
+                    ?.takeIf { ai.antigem.data.agent.codex.codexProviderOf(codexBackend.selectedModelId.value).isEmpty() }
+                return listOfNotNull(limits?.primary, limits?.secondary).map { w -> UsageWindow(w.usedPercent / 100.0, w.resetsAt?.let { it * 1000 }) }
+            }
+            else -> null
+        } ?: return emptyList()
+        return (listOfNotNull(group.fiveHour) + group.weekly).map { it.toUsage() }
+    }
+
+    /** The tool for a message with [files], first choice first. [except]: the tool that just stopped. */
+    private fun pickTool(files: FileNeeds = FileNeeds(), except: AgentKind? = null): RouterPick = RouterRules.next(
+        autoTools().filter { it != except }.map { agent ->
+            // only Antigravity's models take audio and video
+            val suitable = (!files.images || readsImages(agent)) && (!files.media || agent == AgentKind.AGY)
+            RouterTool(agent, canUse(agent), suitable, usageOf(agent), router.cooldown(agent, serverOf(agent)))
+        }, System.currentTimeMillis()
+    )
+
+    private fun needsOf(attachments: List<ChatAttachment>) = FileNeeds(
+        images = attachments.any { it.isImage || it.mimeType?.startsWith("image/") == true },
+        media = attachments.any { it.isAudio || it.mimeType?.startsWith("audio/") == true || it.mimeType?.startsWith("video/") == true }
+    )
+
+    /** The tool Auto starts a new chat on. Null: Auto is not the default, or no tool is ready yet. */
+    private fun autoAgent(): AgentKind? = if (autoSelected()) (pickTool() as? RouterPick.Use)?.agent else null
+
+    /** The next message of the chat on screen picks its tool, so limits of the shown tool don't count yet. */
+    internal fun routesNextMessage(): Boolean = store.currentConversation.value?.let(::isAutoDraft) == true
+
+    /**
+     * [chat] is a chat Auto may start: nothing sent yet (a first message can wait for its memory text), and not one with
+     * its own place (cloud, Teams, Jarvis) or a tool the user named.
+     */
+    private fun isAutoDraft(chat: Conversation): Boolean =
+        autoSelected() && !router.isRouted(queueKey(chat.agent, chat.id)) && chat.agent != AgentKind.LOCAL && !chat.isCloud && !chat.readOnly && chat.id !in router.fixed.value &&
+            chat.isEmptyDraft(messages.value, dmHandoff.value) && !ai.antigem.data.agent.HiddenChats.isQuiet(chat.id) &&
+            ai.antigem.data.teams.TeamCore.pending.value[chat.id] == null && ai.antigem.data.teams.TeamCore.memberOfListedChat(chat.id) == null &&
+            !ai.antigem.data.jarvis.JarvisController.isJarvisTarget(chat.id)
+
+    /** Picks Auto for new chats. True when the fresh chat on screen was started again on another tool (as [setNewChatAgent]). */
+    fun selectAuto(): Boolean {
+        router.select(true)
+        val cur = store.currentConversation.value
+        if (cur != null && !cur.isEmptyDraft(messages.value, dmHandoff.value)) return false
+        cur?.let { router.letGo(it.id) }
+        val agent = autoAgent() ?: return false
+        if (cur?.agent == agent) return false
+        attachNewChat(agent, cur == null || cur.id == store.newChatDraftId.value, null)
+        return true
+    }
+
+    /** Text being typed goes along when Auto moves the chat (from → to). ChatScreen owns the text and takes this once. */
+    private var movedDraft: Pair<String, String>? = null
+
+    internal fun takeMovedDraft(from: String, to: String): Boolean {
+        val moved = movedDraft == Pair(from, to)
+        movedDraft = null
+        return moved
+    }
+
+    /** A new chat on [agent] in the folder of [old], for the same task. Returns its key. */
+    private fun openFor(agent: AgentKind, old: Conversation, shared: Boolean = false): QueueKey? {
+        attachNewChat(agent, shared, null)
+        val folder = old.workspaceUri
+        when (agent) {
+            AgentKind.CLAUDE -> claudeBackend.setWorkspaceOfNewChat(folder)
+            AgentKind.OPENCODE -> openCodeBackend.setWorkspaceOfNewChat(folder)
+            AgentKind.CODEX -> codexBackend.setWorkspaceOfNewChat(folder)
+            AgentKind.DSH -> dshBackend.setWorkspaceOfNewChat(folder)
+            // never in Google's cloud, even when a cloud project is picked for new chats: the files are here
+            AgentKind.AGY -> store.currentConversation.update {
+                it?.copy(cloudProjectId = null, workspaceUri = ai.antigem.data.remote.HostFileUri.of(folder))
+            }
+            AgentKind.LOCAL -> {}
+        }
+        return store.currentConversation.value?.takeIf { it.agent == agent }?.let { queueKey(agent, it.id) }
+    }
+
+    /**
+     * The first message of an Auto chat: the tool is chosen now, for this message. Null: send it in this chat. Otherwise
+     * the result of the send: true when it went to a chat on another tool, false when no tool can take it.
+     */
+    private fun routeFirstMessage(content: String, attachments: List<ChatAttachment>): Boolean? {
+        val chat = store.currentConversation.value?.takeIf(::isAutoDraft) ?: return null
+        val key = queueKey(chat.agent, chat.id)
+        // a command of this tool means nothing to another one
+        if (hiddenPlacement(content) != HiddenPlacement.FRONT) {
+            router.start(key, "")
+            return null
+        }
+        val task = VisibleText.user(content)
+        val needs = needsOf(attachments)
+        when (val pick = pickTool(needs)) {
+            is RouterPick.None -> {
+                router.stick(key, StuckChat(null, needs))
+                return false
+            }
+            is RouterPick.Use -> {
+                router.start(key, task)
+                if (pick.agent == chat.agent) return null
+                _attachments.value = emptyList()
+                val to = openFor(pick.agent, chat) ?: return null
+                router.forget(key)
+                router.start(to, task)
+                sendIn(to, key, PendingMessage(content, attachments))
+                return true
+            }
+        }
+    }
+
+    /** What was last sent in a chat Auto started, as typed and with its files. [row]: its id in the message queue. */
+    private class SentMessage(val text: String, val attachments: List<ChatAttachment>, val row: String?)
+    private val sentMessages = object : LinkedHashMap<String, SentMessage>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SentMessage>?) = size > 4
+    }
+
+    /** The recap a chat's first message carries, by chat id (see [sendExpanded]). */
+    private val recaps = object : LinkedHashMap<String, String>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 4
+    }
+
+    /** The chat being moved to another tool right now. */
+    private val switchingChat = MutableStateFlow<QueueKey?>(null)
+
+    /** A tool reported a limit or a rejected sign-in, for any chat. */
+    private fun onLimit(agent: AgentKind, chat: String, hit: LimitHit) {
+        if (agent == AgentKind.LOCAL) return
+        router.hold(agent, serverOf(agent), RouterRules.cooldown(hit, usageOf(agent), System.currentTimeMillis()))
+        val key = queueKey(agent, chat)
+        if (!router.settings.value.enabled || !router.isRouted(key)) return
+        messageQueue.hold(key)
+        router.stick(key, StuckChat(hit.kind, needsOf(sentMessages[chat]?.attachments.orEmpty())))
+        // a chat in the background keeps its place: it offers the next tool when it is opened (see routerNotice)
+        if (store.currentConversation.value?.id == chat) continueElsewhere(key)
+    }
+
+    /** The button of a chat that stopped while it was not open. */
+    internal fun continueOnNextTool() {
+        store.currentConversation.value?.let { continueElsewhere(queueKey(it.agent, it.id)) }
+    }
+
+    private fun continueElsewhere(key: QueueKey) {
+        if (switchingChat.value != null) return
+        switchingChat.value = key
+        viewModelScope.launch {
+            try {
+                if (settled(key)) moveOn(key)
+            } finally {
+                switchingChat.value = null
+            }
+        }
+    }
+
+    /** The failed turn's last events (its error card, the end of the turn) are still on their way. */
+    private suspend fun settled(key: QueueKey): Boolean = withTimeoutOrNull(10_000) {
+        var t = queueTarget()
+        while (t != null && t.key == key && t.busy) {
+            delay(100)
+            t = queueTarget()
+        }
+        t != null && t.key == key
+    } == true
+
+    /** Opens the next tool's chat with a recap of [key] and sends it the message [key] could not answer. */
+    private fun moveOn(key: QueueKey) {
+        val chat = store.currentConversation.value?.takeIf { it.id == key.chat && it.agent == key.agent } ?: return
+        val said = backendOf(key.agent).messages.value.filter { !it.isStreaming }
+        val lastUser = said.lastOrNull { it.role == MessageRole.USER }
+        val sent = sentMessages[key.chat]
+        val text = sent?.text ?: lastUser?.let { editableText(it.content) }.orEmpty()
+        val files = sent?.attachments ?: lastUser?.let { m ->
+            ai.antigem.data.files.AttachedFiles.parse(m.content).map { ai.antigem.data.files.AttachedFiles.toChatAttachment(it, UUID.randomUUID().toString()) }
+        }.orEmpty()
+        if (text.isBlank() && files.isEmpty()) return
+        // none left: the notice says so and when the first one is back
+        val next = (pickTool(needsOf(files), except = key.agent) as? RouterPick.Use)?.agent ?: return
+
+        val turns = said.mapNotNull { m ->
+            when (m.role) {
+                MessageRole.USER -> RecapTurn(true, VisibleText.user(m.content))
+                MessageRole.ASSISTANT -> RecapTurn(false, VisibleText.reply(m.content))
+                MessageRole.SUMMARY -> RecapTurn(false, (m.contextSummary ?: m.content).trim())
+                else -> null
+            }?.takeIf { it.text.isNotBlank() }
+        }
+        // the unanswered message is sent again, so it is not part of the recap; what was already replied to it is
+        val asked = turns.indexOfLast { it.fromUser }.takeIf { it >= 0 && turns[it].text == VisibleText.user(text) }
+        val recap = RecapBuilder.build(
+            from = ai.antigem.data.teams.health.MemberHealth.agentName(key.agent),
+            task = router.chats.value[key]?.task.orEmpty(),
+            turns = if (asked == null) turns else turns.take(asked),
+            partial = if (asked == null) "" else turns.drop(asked + 1).joinToString("\n\n") { it.text },
+            earlier = said.firstNotNullOfOrNull { m -> RecapBuilder.earlierIn(m.content).takeIf { m.role == MessageRole.USER && it.isNotBlank() } }.orEmpty()
+        )
+        val ownCommand = hiddenPlacement(text) != HiddenPlacement.FRONT
+
+        val to = openFor(next, chat) ?: return
+        router.continued(key, to)
+        recaps[to.chat] = recap
+        sentMessages.remove(key.chat)
+        val message = if (sent?.row != null) PendingMessage(text, files, id = sent.row) else PendingMessage(text, files)
+        if (ownCommand) leaveInComposer(to, message)
+        else {
+            movedDraft = Pair(key.chat, to.chat)
+            sendIn(to, key, message)
+        }
+    }
+
+    /** Sends [message] in the open chat [to], then what still waited in [from]. Its queue keeps it until the tool took it. */
+    private fun sendIn(to: QueueKey, from: QueueKey, message: PendingMessage) {
+        rememberCopies(to.chat, ai.antigem.data.files.AttachedFiles.refsOf(message.attachments), message.attachments)
+        if (!messageQueue.transfer(from, to, message)) {
+            leaveInComposer(to, message)
+            return
+        }
+        viewModelScope.launch {
+            withTimeoutOrNull(20_000) {
+                while (true) {
+                    val t = queueTarget() ?: return@withTimeoutOrNull
+                    if (t.key != to) return@withTimeoutOrNull
+                    if (t.available && !t.busy) {
+                        messageQueue.send(to, message.id)
+                        return@withTimeoutOrNull
+                    }
+                    delay(100)
+                }
+            }
+        }
+    }
+
+    /** The message can't be sent for the user (another tool's command, or too large to wait): it stays theirs to send. */
+    private fun leaveInComposer(to: QueueKey, message: PendingMessage) {
+        movedDraft = null
+        setDraft(to.chat, androidx.compose.ui.text.input.TextFieldValue(message.text, androidx.compose.ui.text.TextRange(message.text.length)))
+        if (message.attachments.isNotEmpty()) savedFiles[to.chat] = DraftFiles().also { it.items.value = message.attachments }
+    }
+
+    private fun onRoutedChatMoved(agent: AgentKind, from: String, to: String) {
+        router.moved(agent, from, to)
+        sentMessages.remove(from)?.let { sentMessages[to] = it }
+        recaps.remove(from)?.let { recaps[to] = it }
+        movedDraft?.let { (old, new) -> if (new == from) movedDraft = Pair(old, to) }
+    }
+
+    private fun watchRoutedChats() {
+        // an unsent Auto chat shows the tool its message will go to: another one when its own stops being usable
+        // (signed out, server gone), or when a better one is ready and nothing is typed yet
+        viewModelScope.launch {
+            merge(
+                claudeAccount.state, codexBackend.state, openCodeBackend.state, dshBackend.state, systemConnectionState,
+                enabledAgents, router.settings, router.holds, store.currentConversation.map { it?.id }.distinctUntilChanged()
+            ).collectLatest {
+                delay(600) // a server that starts goes through several states
+                val chat = store.currentConversation.value?.takeIf(::isAutoDraft) ?: return@collectLatest
+                // a message can be waiting for its files: it is routed when it goes out
+                if (_isUploadingAttachment.value || _attachments.value.any { uploadJobs[it.id]?.isActive == true }) return@collectLatest
+                val next = (pickTool() as? RouterPick.Use)?.agent?.takeIf { it != chat.agent } ?: return@collectLatest
+                val shared = chat.id == store.newChatDraftId.value
+                val untouched = getDraft(if (shared) "new" else chat.id).text.isBlank() && _attachments.value.isEmpty()
+                if (canUse(chat.agent) && !untouched) return@collectLatest
+                val to = openFor(next, chat, shared) ?: return@collectLatest
+                movedDraft = Pair(chat.id, to.chat)
+            }
+        }
+        // a chat that reached its limit while it was not open: its last error card is what is left of it
+        viewModelScope.launch {
+            screenFeed.collect { feed ->
+                val chat = store.currentConversation.value ?: return@collect
+                val last = feed.messages.lastOrNull() ?: return@collect
+                if (feed.loading || last.role != MessageRole.ASSISTANT || last.isStreaming || last.conversationId != chat.id) return@collect
+                val key = queueKey(chat.agent, chat.id)
+                val routed = router.chats.value[key]?.takeIf { router.settings.value.enabled } ?: return@collect
+                if (routed.to != null || key in router.stuck.value || last.id in closedNotices) return@collect
+                AgentLimits.card(last.content)?.let { router.stick(key, StuckChat(it.kind)) }
+            }
+        }
+    }
+
+    /** Replies whose limit notice was closed or answered by a new message. */
+    private val closedNotices = mutableSetOf<String>()
+
+    private fun closeStuck(key: QueueKey) {
+        if (key !in router.stuck.value) return
+        backendOf(key.agent).messages.value.lastOrNull()?.let { closedNotices += it.id }
+        router.unstick(key)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal val routerNotice: StateFlow<RouterNotice?> = combine(
+        store.currentConversation, router.chats, router.stuck, combine(switchingChat, router.holds, router.settings) { s, _, _ -> s },
+        // a tool comes back by itself when its limit starts over
+        router.stuck.flatMapLatest { if (it.isEmpty()) flowOf(Unit) else flow { while (true) { emit(Unit); delay(20_000) } } }
+    ) { chat, chats, stuck, switching, _ ->
+        val key = chat?.let { queueKey(it.agent, it.id) }
+        when {
+            key == null || switching == key -> null
+            key in stuck -> stuckNotice(key.agent, stuck.getValue(key))
+            else -> chats[key]?.let(::linkNotice)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    private fun linkNotice(chat: ai.antigem.data.router.RoutedChat): RouterNotice? = when {
+        chat.linkHidden -> null
+        chat.to != null -> RouterNotice.ContinuedIn(chat.key.agent, chat.limit, chat.to)
+        chat.from != null -> RouterNotice.ContinuedFrom(chat.from)
+        else -> null
+    }
+
+    private fun stuckNotice(agent: AgentKind, stuck: StuckChat): RouterNotice? {
+        val limit = stuck.limit
+        if (limit != null) (pickTool(stuck.needs, except = agent) as? RouterPick.Use)?.let { return RouterNotice.CanContinue(agent, limit, it.agent) }
+        // with every tool, this chat's own one included: it may be the first one back
+        return (pickTool(stuck.needs) as? RouterPick.None)?.let { RouterNotice.NoTool(it) }
+    }
+
+    internal fun closeRouterNotice() {
+        val chat = store.currentConversation.value ?: return
+        val key = queueKey(chat.agent, chat.id)
+        if (key in router.stuck.value) closeStuck(key) else router.hideLink(key)
+    }
+
     val messageQueue = MessageQueueManager(
         viewModelScope, AndroidQueueStorage(application), ::queueTarget,
         deliver = { key, delivery ->
@@ -2451,7 +2887,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
-        store.bindQueue(viewModelScope, messageQueue::finished, messageQueue::rekey)
+        store.bindQueue(viewModelScope, messageQueue::finished) { agent, from, to ->
+            messageQueue.rekey(agent, from, to)
+            onRoutedChatMoved(agent, from, to)
+        }
+        store.bindRouter(viewModelScope, ::onLimit)
+        watchRoutedChats()
         viewModelScope.launch {
             store.currentConversation.collect {
                 if (_contextSend.value?.let(::ownsContextSend) == false) contextSendJob?.cancel()
@@ -2488,7 +2929,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (isLocalEnabled) localBackend.start()
         if (isDshEnabled) dshBackend.start()
         // the first chat follows the new-chat agent (Antigravity's own start-up chat only fills in when it is AGY)
-        if ((isClaudeEnabled || isOpenCodeEnabled || isCodexEnabled || isLocalEnabled || isDshEnabled) && (newChatAgent.value != AgentKind.AGY || AgentKind.AGY !in enabledAgents.value)) startNewChat()
+        if ((isClaudeEnabled || isOpenCodeEnabled || isCodexEnabled || isLocalEnabled || isDshEnabled) && ((autoAgent() ?: newChatAgent.value) != AgentKind.AGY || AgentKind.AGY !in enabledAgents.value)) startNewChat()
         claudeAccount.onAccountChanged = {
             claudeBackend.refreshInfo(force = true)
             viewModelScope.launch { claudeBackend.refreshSessions() }

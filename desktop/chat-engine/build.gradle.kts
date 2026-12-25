@@ -11,6 +11,7 @@ kotlin {
     }
     sourceSets.named("test") {
         kotlin.srcDir("../../app/src/test/java/ai/antigem/domain/power")
+        kotlin.srcDir("../../app/src/test/java/ai/antigem/domain/router")
     }
 }
 

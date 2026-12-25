@@ -152,6 +152,7 @@ enum class SettingsSection(private val titleText: () -> String, private val subt
     /** One DeepSeek Harness page (which one: the agent page enum). */
     DSH_PAGE({ L.common.deepseekHarness }, { L.settings.dialog.installProvidersAndKeysMcpServers }),
     AGENTS({ L.settings.dialog.agents }, { L.settings.dialog.runAntigravityClaudeCodeOpencodeCodex }),
+    AUTO_ROUTER({ L.settings.autoRouter.title }, { L.settings.autoRouter.hint }),
     ENVIRONMENT({ L.settings.environment.title }, { L.settings.environment.hint }),
     GLOBAL_CONTEXT({ L.settings.dialog.globalContext }, { L.settings.dialog.whatEveryChatIsToldAbout }),
     MESSAGE_QUEUE({ L.queue.title }, { L.queue.subtitle }),
@@ -302,7 +303,7 @@ enum class SettingsSection(private val titleText: () -> String, private val subt
         GITHUB_ACCOUNT, GITHUB_IDENTITY, GITHUB_REPOS -> GITHUB
         GITLAB_ACCOUNT, GITLAB_IDENTITY, GITLAB_REPOS -> GITLAB
         APP_RESET -> DATA_RECOVERY
-        GLOBAL_CONTEXT, ENVIRONMENT, AGENT_MEMORY, EGM -> AGENTS
+        GLOBAL_CONTEXT, ENVIRONMENT, AUTO_ROUTER, AGENT_MEMORY, EGM -> AGENTS
         MEMORY_LIST, AGENT_HISTORY -> AGENT_MEMORY
         EGM_SETUP, EGM_REVIEW, EGM_REPORTS, EGM_INSTRUCTIONS -> EGM
         CHANGELOG -> ABOUT_HELP

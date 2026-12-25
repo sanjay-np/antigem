@@ -6,6 +6,7 @@ import ai.antigem.domain.model.ChatAttachment
 import ai.antigem.domain.model.ChatMessage
 import ai.antigem.domain.model.Conversation
 import ai.antigem.domain.model.ToolCall
+import ai.antigem.domain.router.LimitHit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -20,6 +21,8 @@ class ChatSessionStore {
     /** Terminal events for the app-managed queue. Other sessions (Teams, Jarvis) have no listener. */
     var onTurnEnded: (AgentKind, String, Boolean, Boolean) -> Unit = { _, _, _, _ -> }
     var onThreadMoved: (AgentKind, String, String) -> Unit = { _, _, _ -> }
+    /** The tool is at a limit or signed out. Always sent before that turn's [onTurnEnded], for any chat of the agent. */
+    var onLimit: (AgentKind, String, LimitHit) -> Unit = { _, _, _ -> }
 
     val conversations = MutableStateFlow<List<Conversation>>(emptyList())
     val currentConversation = MutableStateFlow<Conversation?>(null)
@@ -54,6 +57,13 @@ class ChatSessionStore {
         }
         onThreadMoved = { agent, from, to ->
             scope.launch { moved(agent, from, to) }
+        }
+    }
+
+    /** The Auto router of the main chat (see [onLimit]). */
+    fun bindRouter(scope: CoroutineScope, limited: (AgentKind, String, LimitHit) -> Unit) {
+        onLimit = { agent, id, hit ->
+            scope.launch { limited(agent, id, hit) }
         }
     }
 }

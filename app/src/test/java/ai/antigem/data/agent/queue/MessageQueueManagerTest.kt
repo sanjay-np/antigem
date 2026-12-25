@@ -492,4 +492,42 @@ class MessageQueueManagerTest {
         assertEquals(QueuePause.UNCONFIRMED, m.view.value!!.queue.paused)
         assertTrue(sent.isEmpty())
     }
+
+    @Test fun aHeldQueueSendsNothingAfterALimit() = runTest {
+        settings = settings.copy(automatic = true, delaySeconds = 0, pauseOnError = false)
+        val m = manager()
+        m.add("next step")
+        m.hold(a)
+        m.finish(failed = true)
+        tick(5000)
+        assertTrue(sent.isEmpty())
+        assertEquals(1, m.view.value!!.queue.items.size)
+    }
+
+    @Test fun transferSendsTheUnansweredMessageBeforeTheWaitingOnes() = runTest {
+        settings = settings.copy(automatic = true, delaySeconds = 0)
+        val m = manager()
+        m.add("second")
+        m.add("third")
+        m.hold(a)
+        target = QueueTarget(b, busy = false, available = true)
+        val first = PendingMessage("first", emptyList())
+        assertTrue(m.transfer(a, b, first))
+        m.refresh()
+        assertEquals(listOf("first", "second", "third"), m.view.value!!.queue.items.map { it.text })
+        m.send(b, first.id)
+        runCurrent()
+        assertEquals(first, sent.single().message)
+    }
+
+    @Test fun transferDropsTheRowThatIsTheSameMessage() = runTest {
+        val m = manager()
+        m.add("failed one")
+        m.add("next")
+        val failed = m.view.value!!.queue.items.first()
+        target = QueueTarget(codex, busy = false, available = true)
+        assertTrue(m.transfer(a, codex, failed))
+        m.refresh()
+        assertEquals(listOf("failed one", "next"), m.view.value!!.queue.items.map { it.text })
+    }
 }

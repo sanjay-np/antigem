@@ -206,6 +206,8 @@ fun ChatInputBar(
      */
     voiceNotesEnabled: Boolean = true,
     focusRequester: FocusRequester = remember { FocusRequester() },
+    /** The Auto router's notice for this chat (card above the queue). */
+    routerCard: (@Composable () -> Unit)? = null,
     /** Messages sent while the agent was working, waiting to be delivered (card above the box). */
     messageQueue: ai.antigem.data.agent.queue.MessageQueueManager? = null,
     queuedMessages: List<ai.antigem.domain.model.QueuedMessage> = emptyList(),
@@ -738,6 +740,9 @@ fun ChatInputBar(
                         }
                     }
                     androidx.compose.animation.AnimatedVisibility(
+                        visible = routerCard != null, enter = queueEnter(), exit = queueExit()
+                    ) { routerCard?.invoke() }
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = messageQueue != null && appQueue != null,
                         enter = queueEnter(), exit = queueExit()
                     ) {
@@ -747,7 +752,7 @@ fun ChatInputBar(
                 }
             }
             val gap = when {
-                appQueue != null || queuedMessages.isNotEmpty() || attachments.isNotEmpty() -> 8.dp
+                routerCard != null || appQueue != null || queuedMessages.isNotEmpty() || attachments.isNotEmpty() -> 8.dp
                 // The 48 dp chip targets already leave 10 dp below their visible pills.
                 chipsVisible -> 0.dp
                 else -> 14.dp

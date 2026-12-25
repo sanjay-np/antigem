@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.codex
 
+import ai.antigem.data.agent.AgentLimits
 import ai.antigem.data.agent.queue.QueueDelivery
 import ai.antigem.data.agent.queue.QueueDeliveryResult
 import ai.antigem.data.agent.queue.PendingMessage
@@ -1434,6 +1435,7 @@ class CodexChatBackend(
     }
 
     private fun fail(targetId: String, clientId: String, title: String, e: Throwable?) {
+        AgentLimits.text(e?.message)?.let { store.onLimit(kind, targetId, it) }
         store.onTurnEnded(kind, targetId, true, false)
         host.logWarn(TAG, "$title: ${e?.message}")
         running.remove(targetId)
@@ -2405,6 +2407,7 @@ class CodexChatBackend(
         }
         if (tid != null && method == "turn/completed") {
             val turn = p.o("turn")
+            if (turn.str("status") != "interrupted") AgentLimits.codex(turn.o("error"))?.let { store.onLimit(kind, tid, it) }
             store.onTurnEnded(kind, tid, turn.str("status") == "failed" || turn.o("error") != null, turn.str("status") == "interrupted")
         }
         if (tid != null && tid != attachedId) {

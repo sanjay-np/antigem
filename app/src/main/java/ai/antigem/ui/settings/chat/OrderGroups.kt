@@ -30,7 +30,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 
 internal data class OrderItem(
     val title: String, val icon: ImageVector, val modifier: Modifier,
-    val image: String? = null, val editIcon: (() -> Unit)? = null
+    val image: String? = null, val editIcon: (() -> Unit)? = null,
+    /** Shown instead of [icon], for a mark that is not one shape (an agent's logo). */
+    val logo: (@Composable () -> Unit)? = null
 )
 
 @Composable
@@ -87,7 +89,8 @@ internal fun OrderGroups(
                                 }.heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Checkbox(active, null, enabled = canToggle)
-                                if (row.editIcon == null) Icon(row.icon, null, Modifier.size(24.dp))
+                                if (row.logo != null) row.logo.invoke()
+                                else if (row.editIcon == null) Icon(row.icon, null, Modifier.size(24.dp))
                                 else IconButton(onClick = row.editIcon) {
                                     NavigationIcon(row.icon, row.image, L.settings.bottomNav.changeIcon + " · " + row.title,
                                         Modifier.size(24.dp))

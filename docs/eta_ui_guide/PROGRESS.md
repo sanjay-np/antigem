@@ -1875,3 +1875,19 @@ Source changes only. No build, generated index, tests, installation or device ch
 ### 2026-12-22 · 8.alpha · Pet preview actions
 
 Compared the grouped appearance choices in Mangi-11’s [Eta 0fbbd4b](https://github.com/Mangi-11/Eta/blob/0fbbd4b0b1a3559815bbc3f2cb830db529775e95/app/src/main/kotlin/io/github/mangi/eta/ui/screens/settings/AppearanceSettingsScreen.kt) (GPLv3). AntiGem uses wrapping action chips under the pet preview, with a separate group for imported states. Each tap starts a fresh local demo and requests the stage even if it has scrolled offscreen. Source changes only. Device review remains pending.
+
+### 2026-12-25 · 3, 5 and 8 follow-up · Auto router
+
+No Eta source was compared for this entry: the local checkout in `.references/Eta/` was missing. The additions reuse measurements, materials and motion from AntiGem’s existing agent picker, app queue card and Settings order list, which earlier entries compared with Mangi-11’s Eta 0fbbd4b (GPLv3). AntiGem adds Auto as the first entry of its agent picker, in the compact menu and in the icon row.
+
+- `AgentPicker.kt` and `CompactAgentPicker.kt` take an optional Auto entry. While it is chosen, no agent is marked and the pill names the tool, as in “Auto · Codex”.
+- `RouterCard.kt` sits above the queue card in the composer accessories and uses the queue card’s shape, border and motion. It links the two chats of a task that changed tools, offers the next tool for a chat that stopped in the background, or says why no tool is available.
+- Settings → Agents → Auto router uses grouped cards, the shared switch and the reorder list of the bottom navigation page. `OrderItem` accepts a logo so the list shows agent logos.
+
+The Android debug sources compile. The debug unit test run finished 699 cases with 687 passed, three skipped and nine Codex transcript cases failing because their recordings are absent. All router, limit and queue cases passed. The device tests don’t compile because `AccountsUiTest.kt` and `HistoryOverlayTest.kt` use names that are no longer in the app. Phone review is pending.
+
+1. Choose Auto in both picker layouts. Expect one marked entry, readable long tool names and an unchanged draft.
+2. Make the first tool return 429 and send a message with an image and a file. Expect a new chat on the next tool in the same folder, with the recap, the files and a link line in both chats. Back returns to the first chat.
+3. Repeat while typing, with queued messages and with the chat in the background. Expect the typed text and the queue to follow. The background chat waits for its button.
+4. Put every tool on hold. Expect the earliest known reset and an unsent message that stays in the box.
+5. Reorder tools with drag and TalkBack, then tap Try now on a skipped tool.

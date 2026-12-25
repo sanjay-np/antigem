@@ -110,7 +110,7 @@ class NewChatAgentPickerTest {
                             switches.add(it)
                             agent = it
                         },
-                        onNewJarvisChat = null, onOpenTeams = null, modifier = Modifier
+                        onNewJarvisChat = null, onOpenTeams = null, auto = null, modifier = Modifier
                     )
                 }
             }
